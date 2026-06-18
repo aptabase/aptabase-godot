@@ -1,0 +1,19 @@
+; Engine configuration file.
+; Minimal project so the repo can be opened directly in Godot to try the
+; addon. When you copy `addons/aptabase` into your own project, just enable
+; the plugin under Project > Project Settings > Plugins.
+
+config_version=5
+
+[application]
+
+config/name="Aptabase Godot"
+config/features=PackedStringArray("4.2")
+
+[autoload]
+
+Aptabase="*res://addons/aptabase/aptabase.gd"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/aptabase/plugin.cfg")

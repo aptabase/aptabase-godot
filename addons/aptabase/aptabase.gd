@@ -50,6 +50,12 @@ var _flush_timer: Timer
 var _session_id := ""
 var _last_touched_unix := 0
 
+## Only one request is ever in flight at a time. This prevents HTTPRequest
+## nodes (and their batches) from piling up while offline or when the server
+## is slow — without it, a 30s timeout against a 10s flush interval would stack
+## several requests at once.
+var _request_in_flight := false
+
 
 ## Initialize the client. Safe to call once, typically from your main scene's
 ## [code]_ready()[/code]. If the configuration is invalid, analytics are
@@ -79,8 +85,10 @@ func init(app_key: String, options: Dictionary = {}) -> void:
 	_is_debug = bool(options.get("is_debug", OS.is_debug_build()))
 	_max_batch_size = mini(int(options.get("max_batch_size", MAX_BATCH_SIZE)), MAX_BATCH_SIZE)
 	_max_batch_size = maxi(_max_batch_size, 1)
-	_flush_interval = float(options.get("flush_interval", 10.0))
-	_timeout = float(options.get("timeout", 30.0))
+	# Clamp to a positive minimum: Timer.wait_time must be > 0, and a tiny
+	# interval would needlessly hammer the network.
+	_flush_interval = maxf(float(options.get("flush_interval", 10.0)), 0.5)
+	_timeout = maxf(float(options.get("timeout", 30.0)), 0.0)
 
 	var base_url_opt := str(options.get("base_url", ""))
 	_base_url = base_url_opt if not base_url_opt.is_empty() else _resolve_base_url(app_key)
@@ -121,6 +129,11 @@ func track(event_name: String, props: Dictionary = {}) -> void:
 
 	_event_queue.append(event)
 
+	# Hard cap so extended offline play (events queued, never sent) can't grow
+	# memory without bound. Keep the most recent MAX_QUEUE_SIZE events.
+	if _event_queue.size() > MAX_QUEUE_SIZE:
+		_event_queue = _event_queue.slice(_event_queue.size() - MAX_QUEUE_SIZE)
+
 	if _event_queue.size() >= _max_batch_size:
 		flush()
 
@@ -130,6 +143,12 @@ func track(event_name: String, props: Dictionary = {}) -> void:
 ## the queue is empty.
 func flush() -> void:
 	if not _initialized or _event_queue.is_empty():
+		return
+
+	# One request at a time: if a send is already running, leave the events
+	# queued. They'll go out when the current request finishes (see the drain
+	# in _on_request_completed) or on the next timer tick.
+	if _request_in_flight:
 		return
 
 	var batch := _event_queue.slice(0, _max_batch_size)
@@ -147,8 +166,11 @@ func _start_flush_timer() -> void:
 
 
 func _send_batch(batch: Array) -> void:
-	# One HTTPRequest node per batch lets requests overlap safely (a single
-	# node can only run one request at a time) and is freed when done.
+	_request_in_flight = true
+
+	# A fresh HTTPRequest node per send, freed as soon as the request finishes
+	# (request_completed always fires — on success, failure, or timeout — so the
+	# node never leaks).
 	var http := HTTPRequest.new()
 	http.timeout = _timeout
 	add_child(http)
@@ -169,13 +191,18 @@ func _send_batch(batch: Array) -> void:
 	if err != OK:
 		push_warning("[Aptabase] Could not start request (error %d). Events re-queued." % err)
 		http.queue_free()
+		_request_in_flight = false
 		_requeue(batch)
 
 
 func _on_request_completed(result: int, response_code: int, body: PackedByteArray, batch: Array, http: HTTPRequest) -> void:
 	http.queue_free()
+	_request_in_flight = false
 
 	if result != HTTPRequest.RESULT_SUCCESS:
+		# Offline / DNS / connection failures land here. Re-queue and wait for
+		# the next timer tick — we deliberately don't retry immediately, to
+		# avoid hammering the network while offline.
 		push_warning("[Aptabase] Request failed (result %d). Events re-queued." % result)
 		_requeue(batch)
 		return
@@ -194,6 +221,11 @@ func _on_request_completed(result: int, response_code: int, body: PackedByteArra
 
 	if _is_debug:
 		print("[Aptabase] sent %d event(s)." % batch.size())
+
+	# Success: drain any remaining backlog right away so a burst clears quickly
+	# instead of trickling out one batch per timer tick.
+	if not _event_queue.is_empty():
+		flush()
 
 
 func _requeue(batch: Array) -> void:
@@ -245,7 +277,9 @@ func _now_iso8601() -> String:
 
 
 func _notification(what: int) -> void:
-	# Best-effort flush when the game is closing. The HTTP round-trip may not
-	# finish during teardown, but queued events get one last chance to send.
+	# Best-effort flush when the game is closing. This kicks off a send, but the
+	# async round-trip generally won't complete during teardown, so the last
+	# unsent batch may be lost on quit — lower flush_interval if that matters.
+	# It never blocks or errors; it's purely a "last chance" attempt.
 	if what == NOTIFICATION_WM_CLOSE_REQUEST or what == NOTIFICATION_PREDELETE:
 		flush()

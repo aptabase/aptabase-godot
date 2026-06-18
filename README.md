@@ -84,13 +84,22 @@ Your app key determines the server region:
 
 - `track()` only appends to an in-memory queue and returns immediately.
 - Events are flushed on a timer (`flush_interval`), as soon as a batch fills up
-  (`max_batch_size`), and once more on quit (best-effort).
-- Each batch is sent through its own short-lived `HTTPRequest` node, so requests
-  never block the main thread and can overlap safely.
+  (`max_batch_size`), and once more on quit (best-effort — the async round-trip
+  may not finish during shutdown, so the last unsent batch can be lost).
+- Each batch is sent through a short-lived `HTTPRequest` node that is freed as
+  soon as the request finishes, so requests never block the main thread.
+- Only **one request is in flight at a time**. When it succeeds, any backlog is
+  drained immediately; on failure it waits for the next tick, so the client
+  never hammers the network or stacks up requests.
 - On a network error or a `5xx` response, the batch is **re-queued** for the next
   flush. A `4xx` response (bad key/payload) is dropped, since retrying can't help.
-- The queue is capped at 1000 events; if a long offline period overflows it, the
-  oldest events are dropped (with a warning) rather than growing memory forever.
+
+### Offline safety (bounded memory)
+
+The queue is hard-capped at **1000 events**. While offline, `track()` keeps the
+most recent 1000 events and drops the oldest — memory stays bounded no matter how
+long the game runs without a connection, and only a single `HTTPRequest` node is
+ever alive. No leaks, no unbounded growth, no OOM.
 
 In short: **a failed HTTP call is caught, logged, and never propagates to your game.**
 

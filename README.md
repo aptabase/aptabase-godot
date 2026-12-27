@@ -62,7 +62,41 @@ Aptabase.init("A-EU-0000000000", {
 
 If the configuration is invalid (missing/malformed app key, unresolved base URL),
 analytics are **disabled silently** — an error is logged via `push_error`, and
-`track()`/`flush()` become no-ops. Your game keeps running either way.
+`track()`/`track_error()`/`flush()` become no-ops. Your game keeps running either way.
+
+## Error Reporting
+
+> Error reporting is in beta. Reports appear on the `Errors` page of your Aptabase dashboard.
+
+GDScript has no exceptions, so report the failures your game detects with `track_error`:
+
+```gdscript
+var err := ResourceSaver.save(data, path)
+if err != OK:
+    Aptabase.track_error("Could not save: " + error_string(err), {"type": "SaveError"})
+```
+
+It takes a message and an optional options dictionary:
+
+```gdscript
+Aptabase.track_error("Could not load the level", {
+    "type": "LevelError",  # Groups similar errors (default "Error")
+    "fatal": true,         # For errors the game can't recover from (default false)
+    "stack_trace": "",     # Default: the stack of this call, where available
+})
+```
+
+A few important notes about error reporting:
+
+- Each report includes the type, message, stack trace, severity (`error` or `fatal`), OS and app version.
+- Godot 4.5+ provides the stack trace in debug builds, and in release builds when the
+  `debug/settings/gdscript/always_track_call_stacks` project setting is enabled. Older
+  versions only provide it when running with the debugger, such as from the editor.
+- Reports are sent right away, one at a time. On a network error, `408`, `429` or `5xx`
+  they're retried on the next flush; up to 25 are kept in memory. Any other `4xx` is dropped.
+- Script errors and engine crashes are not captured automatically.
+- Errors count against a separate monthly error quota. When the quota is exhausted, the
+  server rejects new reports until it resets.
 
 ## App Key Format
 
@@ -78,7 +112,8 @@ Your app key determines the server region:
 | --- | --- |
 | `Aptabase.init(app_key: String, options := {})` | Configure and start the client. Call once. |
 | `Aptabase.track(event_name: String, props := {})` | Queue an event (non-blocking). |
-| `Aptabase.flush()` | Send queued events now. |
+| `Aptabase.track_error(message: String, options := {})` | Report an error (non-blocking). |
+| `Aptabase.flush()` | Send queued events and error reports now. |
 
 ## How sending works
 

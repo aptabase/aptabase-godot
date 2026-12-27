@@ -28,6 +28,10 @@ const SESSION_TIMEOUT_SECONDS := 3600 # 1 hour, mirrors the other Aptabase SDKs.
 ## without bound. Oldest events beyond this are dropped on re-queue.
 const MAX_QUEUE_SIZE := 1000
 
+## Error reports are sent one per request, so only a few are kept while offline.
+## New ones are dropped when full, to keep the ones closest to the cause.
+const MAX_ERROR_QUEUE_SIZE := 25
+
 const _HOSTS := {
 	"EU": "https://eu.aptabase.com",
 	"US": "https://us.aptabase.com",
@@ -44,6 +48,7 @@ var _timeout := 30.0
 var _initialized := false
 
 var _event_queue: Array = []
+var _error_queue: Array = []
 var _system_props: Dictionary = {}
 var _flush_timer: Timer
 
@@ -55,6 +60,10 @@ var _last_touched_unix := 0
 ## is slow — without it, a 30s timeout against a 10s flush interval would stack
 ## several requests at once.
 var _request_in_flight := false
+
+## Same as above, for error reports. They have their own request so that a slow
+## batch of events doesn't delay them.
+var _error_request_in_flight := false
 
 
 ## Initialize the client. Safe to call once, typically from your main scene's
@@ -138,10 +147,61 @@ func track(event_name: String, props: Dictionary = {}) -> void:
 		flush()
 
 
-## Send any queued events now. Called automatically on a timer, when a batch
+## Report an error to the Errors page of the dashboard. Non-blocking: the report
+## is sent right away, and retried on the next flush if the network or the server
+## is unavailable. No-op if the client was not initialized successfully.
+##
+## [param message] describes the error. [param options] may contain:
+## [code]type[/code] (String, groups similar errors, defaults to
+## [code]"Error"[/code]), [code]fatal[/code] (bool, for errors the game can't
+## recover from) and [code]stack_trace[/code] (String, defaults to the stack of
+## this call where Godot provides it).
+## [codeblock]
+## var err := ResourceSaver.save(data, path)
+## if err != OK:
+##     Aptabase.track_error("Could not save: " + error_string(err), {"type": "SaveError"})
+## [/codeblock]
+func track_error(message: String, options: Dictionary = {}) -> void:
+	if not _initialized:
+		return
+
+	if _error_queue.size() >= MAX_ERROR_QUEUE_SIZE:
+		push_warning("[Aptabase] Error queue full; report dropped.")
+		return
+
+	var type := str(options.get("type", "")).strip_edges()
+	if type.is_empty():
+		type = "Error"
+	var fatal := bool(options.get("fatal", false))
+	var stack_trace := str(options.get("stack_trace", ""))
+	if stack_trace.is_empty():
+		stack_trace = _capture_stack_trace()
+
+	# The server rejects the whole report when a field is over its limit.
+	_error_queue.append({
+		"errorType": _truncate(type, 100),
+		"errorMessage": _truncate("%s%s: %s" % ["Fatal " if fatal else "", type, message], 5000),
+		"stackTrace": _truncate(stack_trace, 10000),
+		"timestamp": _now_iso8601(),
+		"sessionId": _get_or_create_session(),
+		"platform": "Godot",
+		"osName": _truncate(OS.get_name(), 30),
+		"osVersion": _truncate(OS.get_version(), 100),
+		"appVersion": _truncate(_app_version, 50),
+		"sdkVersion": SDK_VERSION,
+		"severity": "fatal" if fatal else "error",
+		"kind": "crash" if fatal else "handled",
+		"isDebug": _is_debug,
+	})
+	_flush_errors()
+
+
+## Send any queued events and error reports now. Called automatically on a timer, when a batch
 ## fills up, and on quit. Safe to call manually. No-op if not initialized or
 ## the queue is empty.
 func flush() -> void:
+	_flush_errors()
+
 	if not _initialized or _event_queue.is_empty():
 		return
 
@@ -236,6 +296,91 @@ func _requeue(batch: Array) -> void:
 		combined = combined.slice(overflow)
 		push_warning("[Aptabase] Queue full; dropped %d oldest event(s)." % overflow)
 	_event_queue = combined
+
+
+func _flush_errors() -> void:
+	# HTTPRequest only works inside the tree, which is not the case during teardown.
+	if _error_request_in_flight or _error_queue.is_empty() or not is_inside_tree():
+		return
+
+	_error_request_in_flight = true
+
+	var http := HTTPRequest.new()
+	http.timeout = _timeout
+	add_child(http)
+
+	http.request_completed.connect(
+		func(result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+			http.queue_free()
+			_on_error_request_completed(result, response_code, body)
+	)
+
+	var err := http.request(_base_url + "/api/v0/error", PackedStringArray([
+		"App-Key: " + _app_key,
+		"Content-Type: application/json",
+	]), HTTPClient.METHOD_POST, JSON.stringify(_error_queue[0]))
+	if err != OK:
+		push_warning("[Aptabase] Could not start request (error %d). Error report kept." % err)
+		http.queue_free()
+		_error_request_in_flight = false
+
+
+func _on_error_request_completed(result: int, response_code: int, body: PackedByteArray) -> void:
+	_error_request_in_flight = false
+
+	# Unlike other 4xx, 408 and 429 (rate limit) are transient. An exhausted
+	# monthly error quota is a 403, so it's never retried.
+	if result != HTTPRequest.RESULT_SUCCESS or response_code >= 500 or response_code in [408, 429]:
+		push_warning("[Aptabase] Error report failed (result %d, HTTP %d). Will retry." % [result, response_code])
+		return
+
+	if response_code >= 300:
+		push_warning("[Aptabase] Server rejected the error report (HTTP %d): %s. Dropping." % [
+			response_code, body.get_string_from_utf8()
+		])
+	elif _is_debug:
+		print("[Aptabase] sent 1 error report.")
+
+	_error_queue.pop_front()
+	_flush_errors()
+
+
+## Returns the script stack of the caller of [method track_error], one frame per
+## line. Empty when Godot doesn't provide it: before 4.5 it requires the debugger,
+## since 4.5 release builds need the
+## [code]debug/settings/gdscript/always_track_call_stacks[/code] project setting.
+func _capture_stack_trace() -> String:
+	var lines := PackedStringArray()
+	var own_path: String = get_script().resource_path
+
+	# call() as the method doesn't exist before 4.5.
+	if Engine.has_method("capture_script_backtraces"):
+		for backtrace in Engine.call("capture_script_backtraces"):
+			for i in backtrace.get_frame_count():
+				if backtrace.get_frame_file(i) != own_path:
+					lines.append("at %s (%s:%d)" % [
+						backtrace.get_frame_function(i), backtrace.get_frame_file(i), backtrace.get_frame_line(i)
+					])
+	else:
+		for frame in get_stack():
+			if frame["source"] != own_path:
+				lines.append("at %s (%s:%d)" % [frame["function"], frame["source"], frame["line"]])
+
+	return "\n".join(lines)
+
+
+## The limits of the server are in UTF-16 units, where characters such as emojis
+## take two, while the length of a String counts them as one.
+func _truncate(value: String, max_length: int) -> String:
+	if value.length() * 2 <= max_length:
+		return value
+
+	var length := 0
+	for i in value.length():
+		length += 2 if value.unicode_at(i) > 0xFFFF else 1
+		if length > max_length:
+			return value.left(i)
+	return value
 
 
 func _resolve_base_url(app_key: String) -> String:

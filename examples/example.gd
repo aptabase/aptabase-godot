@@ -23,6 +23,11 @@ func _ready() -> void:
 		"character": "knight",
 	})
 
+	# Report an error your game detected and recovered from.
+	var err := ConfigFile.new().load("user://missing.cfg")
+	if err != OK:
+		Aptabase.track_error("Could not load the config: " + error_string(err), {"type": "ConfigError"})
+
 	# Events flush automatically on a timer, when a batch fills up, and on
 	# quit. You can also force a flush whenever you like:
 	Aptabase.flush()
